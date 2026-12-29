@@ -1,0 +1,320 @@
+//@version=6
+// All-in-One Futures Indicator for TradingView
+// Built with the free "trading-indicator-builder" skill for Claude.
+// Your entry rule + a scorecard that counts it, VWAP, moving averages, key levels, gaps, position size, alerts.
+// Works on closed bars only, so signals do not repaint. It draws and counts. It never places orders.
+// Educational example. Test it on a simulated account first. Not financial advice.
+indicator("All-in-One Futures", "AIO Futures", overlay = true, max_lines_count = 300, max_boxes_count = 100, max_labels_count = 200)
+
+// ───────────── SETTINGS (Claude edits the default values in this block) ─────────────
+G1 = "1. Session"
+string TZ        = input.string("America/New_York", "Time zone", group = G1)
+int    openHour  = input.int(9,  "Open hour",   minval = 0, maxval = 23, group = G1, inline = "o")
+int    openMin   = input.int(30, "minute",      minval = 0, maxval = 59, group = G1, inline = "o")
+int    closeHour = input.int(16, "Close hour",  minval = 0, maxval = 23, group = G1, inline = "c")
+int    closeMin  = input.int(0,  "minute",      minval = 0, maxval = 59, group = G1, inline = "c")
+
+G2 = "2. Entry rule and scorecard"
+string rule      = input.string("Range breakout", "Entry rule", options = ["Range breakout", "VWAP cross", "EMA cross", "My own rule"], group = G2)
+int    orMinutes = input.int(30, "Opening range length (minutes)", minval = 1, maxval = 120, group = G2)
+bool   showORB   = input.bool(true, "Show the opening range", group = G2)
+int    lastMins  = input.int(180, "Stop looking for entries this many minutes after the open", minval = 5, group = G2)
+int    flatMins  = input.int(15, "Close test trades this many minutes before the close", minval = 0, group = G2)
+string direction = input.string("Both", "Direction", options = ["Both", "Long only", "Short only"], group = G2)
+string stopMode  = input.string("ATR", "Stop", options = ["ATR", "Range middle", "Range other side"], group = G2)
+int    atrLen    = input.int(14, "ATR length", minval = 1, group = G2)
+float  atrMult   = input.float(2.0, "ATR stop size", minval = 0.1, step = 0.25, group = G2)
+float  targetR   = input.float(2.0, "Target in R (0 = no target)", minval = 0, step = 0.5, group = G2)
+float  maxStop   = input.float(0.0, "Skip if risk is over this many points (0 = off)", minval = 0, group = G2)
+float  costPts   = input.float(1.2, "Round trip cost in points", minval = 0, step = 0.1, group = G2)
+
+G3 = "3. VWAP and moving averages"
+bool   showVWAP  = input.bool(true, "Show session VWAP", group = G3)
+bool   showBands = input.bool(false, "Show VWAP bands", group = G3)
+float  bandMult  = input.float(1.0, "Band width (standard deviations)", minval = 0.1, step = 0.1, group = G3)
+bool   showEMA   = input.bool(true, "Show moving averages", group = G3)
+int    ema1Len   = input.int(9,   "Fast EMA", minval = 1, group = G3)
+int    ema2Len   = input.int(21,  "Middle EMA", minval = 1, group = G3)
+int    ema3Len   = input.int(200, "Slow EMA", minval = 1, group = G3)
+
+G4 = "4. Key levels"
+bool   showPrev  = input.bool(true, "Previous day high, low and close", group = G4)
+bool   showON    = input.bool(true, "Overnight high and low", group = G4)
+
+G5 = "5. Fair value gaps"
+bool   showFVG   = input.bool(false, "Show fair value gaps", group = G5)
+int    fvgTicks  = input.int(20, "Smallest gap (ticks)", minval = 1, group = G5)
+int    fvgKeep   = input.int(6, "Newest gaps to keep", minval = 1, maxval = 40, group = G5)
+
+G6 = "6. Dashboard and position size"
+bool   showDash  = input.bool(true, "Show dashboard", group = G6)
+float  riskUSD   = input.float(100, "Money at risk per trade", minval = 1, group = G6)
+string dashPos   = input.string("Top right", "Dashboard corner", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = G6)
+
+// ───────────── TIME ─────────────
+// minutes since midnight in the chosen time zone, for this bar's start and end
+int tfMin    = int(timeframe.in_seconds() / 60)
+int barStart = hour(time, TZ) * 60 + minute(time, TZ)
+int barEnd   = barStart + tfMin
+int dayKey   = year(time, TZ) * 10000 + month(time, TZ) * 100 + dayofmonth(time, TZ)
+int openT    = openHour * 60 + openMin
+int closeT   = closeHour * 60 + closeMin
+int orEndT   = openT + orMinutes
+int lastT    = openT + lastMins
+int flatT    = closeT - flatMins
+bool newDay  = na(dayKey[1]) or dayKey != dayKey[1]
+bool inRTH   = barStart >= openT and barStart < closeT
+bool goodTF  = timeframe.isintraday and orMinutes % tfMin == 0
+bool useRange = rule == "Range breakout" or stopMode != "ATR"
+
+// ───────────── KEY LEVELS ─────────────
+var float rthHigh = na
+var float rthLow  = na
+var float rthClose = na
+var float pdHigh  = na
+var float pdLow   = na
+var float pdClose = na
+var float onHigh  = na
+var float onLow   = na
+var bool  rthSeen = false     // today's regular session has started
+bool firstRTH = inRTH and not (inRTH[1] and not newDay)
+if firstRTH
+    // the last finished regular session becomes "previous day"
+    pdHigh  := rthHigh
+    pdLow   := rthLow
+    pdClose := rthClose
+    rthHigh := high
+    rthLow  := low
+    rthSeen := true
+if inRTH
+    rthHigh  := math.max(rthHigh, high)
+    rthLow   := math.min(rthLow, low)
+    rthClose := close
+else
+    if rthSeen
+        // first bar after the close starts a new overnight range
+        onHigh  := high
+        onLow   := low
+        rthSeen := false
+    else
+        onHigh := math.max(nz(onHigh, high), high)
+        onLow  := math.min(nz(onLow, low), low)
+float shownPDH = inRTH ? pdHigh  : rthHigh
+float shownPDL = inRTH ? pdLow   : rthLow
+float shownPDC = inRTH ? pdClose : rthClose
+
+// ───────────── VWAP AND EMAs ─────────────
+var float vSum = 0.0
+var float pvSum = 0.0
+var float ppvSum = 0.0
+if firstRTH
+    vSum   := 0.0
+    pvSum  := 0.0
+    ppvSum := 0.0
+if inRTH
+    vSum   += nz(volume)
+    pvSum  += hlc3 * nz(volume)
+    ppvSum += hlc3 * hlc3 * nz(volume)
+float vwapNow = inRTH and vSum > 0 ? pvSum / vSum : na
+float vwapDev = na(vwapNow) ? na : math.sqrt(math.max(0.0, ppvSum / vSum - vwapNow * vwapNow))
+float ema1 = ta.ema(close, ema1Len)
+float ema2 = ta.ema(close, ema2Len)
+float ema3 = ta.ema(close, ema3Len)
+
+float atrNow = ta.atr(atrLen)
+
+// ───────────── ENTRY RULE + SCORECARD ─────────────
+var float orHigh = na
+var float orLow  = na
+var bool  orReady = false
+var bool  didLong = false
+var bool  didShort = false
+var int   posSide = 0         // the test trade the scorecard is following
+var float posEntry = na
+var float posStop = na
+var float posRisk = na
+var float posTarget = na
+var int   pendSide = 0
+var float pendStop = na
+var int   nTrades = 0
+var int   nWins = 0
+var float sumR = 0.0
+var float winR = 0.0
+var float lossR = 0.0
+var float peakR = 0.0
+var float worstR = 0.0
+var int   firstDay = na
+var float lastR = na
+bool longSignal = false
+bool shortSignal = false
+bool emaUp   = ta.crossover(ema1, ema2)
+bool emaDown = ta.crossunder(ema1, ema2)
+bool vwapUp   = inRTH and inRTH[1] and close > vwapNow and close[1] <= vwapNow[1]
+bool vwapDown = inRTH and inRTH[1] and close < vwapNow and close[1] >= vwapNow[1]
+
+// ───────────── MY OWN RULE (Claude writes your rule here) ─────────────
+// Set these to true on the bar where your rule is met. Use closed-bar values only: close, high[1], ema1, vwapNow ...
+bool myLong  = false
+bool myShort = false
+
+// ───────────── COUNT THE TRADES ─────────────
+float exitPrice = na
+if barstate.isconfirmed and goodTF
+    if newDay
+        // nothing is held overnight: a day that ended early closes at its last price
+        if posSide != 0
+            exitPrice := close[1]
+        orHigh := na
+        orLow := na
+        orReady := false
+        didLong := false
+        didShort := false
+        pendSide := 0
+    if not na(exitPrice)
+        float r0 = (posSide * (exitPrice - posEntry) - costPts) / posRisk
+        nTrades += 1
+        nWins += r0 > 0 ? 1 : 0
+        winR += math.max(r0, 0.0)
+        lossR += math.max(-r0, 0.0)
+        sumR += r0
+        peakR := math.max(peakR, sumR)
+        worstR := math.max(worstR, peakR - sumR)
+        lastR := r0
+        posSide := 0
+        exitPrice := na
+    // a signal on the last bar is entered at this bar's open
+    if pendSide != 0 and posSide == 0
+        float risk = pendSide * (open - pendStop)
+        if risk > 0 and (maxStop <= 0 or risk <= maxStop)
+            posSide := pendSide
+            posEntry := open
+            posStop := pendStop
+            posRisk := risk
+            posTarget := targetR > 0 ? open + pendSide * risk * targetR : na
+            firstDay := na(firstDay) ? dayKey : firstDay
+    pendSide := 0
+    // exits: stop first, then target, then time
+    if posSide != 0
+        bool stopHit = posSide > 0 ? low <= posStop : high >= posStop
+        bool tgtHit = not na(posTarget) and (posSide > 0 ? high >= posTarget : low <= posTarget)
+        if stopHit
+            exitPrice := posSide > 0 ? math.min(open, posStop) : math.max(open, posStop)
+        else if tgtHit
+            exitPrice := posTarget
+        else if barEnd >= flatT
+            exitPrice := close
+    if not na(exitPrice)
+        float r1 = (posSide * (exitPrice - posEntry) - costPts) / posRisk
+        nTrades += 1
+        nWins += r1 > 0 ? 1 : 0
+        winR += math.max(r1, 0.0)
+        lossR += math.max(-r1, 0.0)
+        sumR += r1
+        peakR := math.max(peakR, sumR)
+        worstR := math.max(worstR, peakR - sumR)
+        lastR := r1
+        posSide := 0
+    // build the opening range
+    if barStart >= openT and barStart < orEndT
+        orHigh := na(orHigh) ? high : math.max(orHigh, high)
+        orLow := na(orLow) ? low : math.min(orLow, low)
+        orReady := barEnd >= orEndT
+    // look for an entry on this closed bar: one long try and one short try a day
+    bool rangeOK = not useRange or (orReady and barStart >= orEndT)
+    if inRTH and rangeOK and barEnd <= lastT
+        bool goLong  = rule == "Range breakout" ? close > orHigh : rule == "VWAP cross" ? vwapUp : rule == "EMA cross" ? emaUp : myLong
+        bool goShort = rule == "Range breakout" ? close < orLow : rule == "VWAP cross" ? vwapDown : rule == "EMA cross" ? emaDown : myShort
+        if goLong and not didLong
+            didLong := true
+            if direction != "Short only"
+                longSignal := true
+                if posSide == 0
+                    pendSide := 1
+                    pendStop := stopMode == "ATR" ? close - atrMult * atrNow : stopMode == "Range middle" ? (orHigh + orLow) / 2 : orLow
+        else if goShort and not didShort
+            didShort := true
+            if direction != "Long only"
+                shortSignal := true
+                if posSide == 0
+                    pendSide := -1
+                    pendStop := stopMode == "ATR" ? close + atrMult * atrNow : stopMode == "Range middle" ? (orHigh + orLow) / 2 : orHigh
+
+// ───────────── FAIR VALUE GAPS ─────────────
+var array<box> gaps = array.new<box>()
+var array<int> gapSide = array.new<int>()
+if showFVG and barstate.isconfirmed and bar_index > 2
+    float need = fvgTicks * syminfo.mintick
+    if low - high[2] >= need
+        gaps.push(box.new(bar_index - 1, low, bar_index + 1, high[2], border_color = color.new(color.teal, 60), bgcolor = color.new(color.teal, 85)))
+        gapSide.push(1)
+    if low[2] - high >= need
+        gaps.push(box.new(bar_index - 1, low[2], bar_index + 1, high, border_color = color.new(color.red, 60), bgcolor = color.new(color.red, 85)))
+        gapSide.push(-1)
+    // a gap is finished once price closes all the way through it
+    int i = gaps.size() - 1
+    while i >= 0
+        box b = gaps.get(i)
+        bool done = gapSide.get(i) > 0 ? close < b.get_bottom() : close > b.get_top()
+        if done or gaps.size() - i > fvgKeep
+            b.delete()
+            gaps.remove(i)
+            gapSide.remove(i)
+        else
+            b.set_right(bar_index + 1)
+        i -= 1
+
+// ───────────── DRAWING ─────────────
+bool orbOn = showORB and orReady and inRTH
+plot(orbOn ? orHigh : na, "Range high", color.new(color.teal, 0), 2, plot.style_linebr)
+plot(orbOn ? orLow : na, "Range low", color.new(color.red, 0), 2, plot.style_linebr)
+plot(showVWAP ? vwapNow : na, "VWAP", color.new(color.orange, 0), 2, plot.style_linebr)
+plot(showVWAP and showBands ? vwapNow + bandMult * vwapDev : na, "VWAP upper", color.new(color.orange, 60), 1, plot.style_linebr)
+plot(showVWAP and showBands ? vwapNow - bandMult * vwapDev : na, "VWAP lower", color.new(color.orange, 60), 1, plot.style_linebr)
+plot(showEMA ? ema1 : na, "Fast EMA", color.new(color.aqua, 0))
+plot(showEMA ? ema2 : na, "Middle EMA", color.new(color.blue, 0))
+plot(showEMA ? ema3 : na, "Slow EMA", color.new(color.purple, 0))
+plot(showPrev ? shownPDH : na, "Previous day high", color.new(color.gray, 0), 1, plot.style_stepline)
+plot(showPrev ? shownPDL : na, "Previous day low", color.new(color.gray, 0), 1, plot.style_stepline)
+plot(showPrev ? shownPDC : na, "Previous close", color.new(color.gray, 50), 1, plot.style_stepline)
+plot(showON ? onHigh : na, "Overnight high", color.new(color.fuchsia, 40), 1, plot.style_stepline)
+plot(showON ? onLow : na, "Overnight low", color.new(color.fuchsia, 40), 1, plot.style_stepline)
+plotshape(longSignal, "Long signal", shape.triangleup, location.belowbar, color.teal, size = size.small)
+plotshape(shortSignal, "Short signal", shape.triangledown, location.abovebar, color.red, size = size.small)
+
+// ───────────── ALERTS ─────────────
+alertcondition(longSignal, "Long signal", "{{ticker}}: long entry rule met on a closed bar")
+alertcondition(shortSignal, "Short signal", "{{ticker}}: short entry rule met on a closed bar")
+
+// ───────────── DASHBOARD ─────────────
+f_pos(string p) =>
+    switch p
+        "Bottom right" => position.bottom_right
+        "Top left" => position.top_left
+        "Bottom left" => position.bottom_left
+        => position.top_right
+f_sign(float v, string f) => (v > 0 ? "+" : "") + str.tostring(v, f)
+f_row(table t, int row, string k, string v, color c) =>
+    table.cell(t, 0, row, k, text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    table.cell(t, 1, row, v, text_color = c, text_halign = text.align_right, text_size = size.small)
+
+var table dash = table.new(f_pos(dashPos), 2, 11, bgcolor = color.new(#10261E, 5), border_width = 0)
+if showDash and barstate.islast
+    if not goodTF
+        f_row(dash, 0, "Chart", "Use a time frame that divides into " + str.tostring(orMinutes) + " min", color.orange)
+    else
+        float stopPts = stopMode == "ATR" ? atrMult * atrNow : orReady ? (orHigh - orLow) * (stopMode == "Range middle" ? 0.5 : 1.0) : na
+        float size = na(stopPts) or stopPts <= 0 ? na : math.floor(riskUSD / (stopPts * syminfo.pointvalue))
+        float avgR = nTrades > 0 ? sumR / nTrades : na
+        string note = nTrades < 30 ? "TOO FEW TRADES" : nTrades < 100 ? "Early, keep collecting" : "100+ trades"
+        color noteC = nTrades < 30 ? color.red : nTrades < 100 ? color.orange : color.lime
+        f_row(dash, 0, "Scorecard", rule + ", " + str.lower(direction), color.white)
+        f_row(dash, 1, "Trades on this chart", str.tostring(nTrades), color.white)
+        f_row(dash, 2, "Sample", note, noteC)
+        f_row(dash, 3, "Average R", na(avgR) ? "-" : f_sign(avgR, "0.00") + "R", nz(avgR) >= 0 ? color.lime : color.red)
+        f_row(dash, 4, "Total R after costs", nTrades > 0 ? f_sign(sumR, "0.0") + "R" : "-", sumR >= 0 ? color.lime : color.red)
+        f_row(dash, 5, "Winners", nTrades > 0 ? str.tostring(100.0 * nWins / nTrades, "0") + "%" : "-", color.white)
+        f_row(dash, 6, "Profit factor", lossR > 0 ? str.tostring(winR / lossR, "0.00") : "-", color.white)
+        f_row(dash, 7, "Worst drop", str.tostring(worstR, "0.0") + "R", color.white)
+        f_row(dash, 8, "Risk per contract", na(stopPts) ? "waiting for the range" : str.tostring(stopPts, "0.0") + " pts", color.white)
+        f_row(dash, 9, "Size for " + str.tostring(riskUSD, "0") + " risk", na(size) ? "-" : size < 1 ? "0, stop too wide" : str.tostring(size, "0"), na(size) ? color.white : size < 1 ? color.orange : color.white)
+        f_row(dash, 10, "Hypothetical, past data", "not a prediction", color.gray)
